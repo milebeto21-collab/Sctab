@@ -1,0 +1,505 @@
+import pygame
+import sys
+import math
+import random
+from collections import deque
+
+"""
+Pac-Man en Pygame — versión completa de una sola pieza (sin imágenes ni sonidos)
+Características:
+- Laberinto estilo clásico en mosaicos 28x31.
+- Puntos (pellets) y superpuntos (power pellets).
+- 4 fantasmas (Blinky, Pinky, Inky, Clyde) con comportamiento de persecución simple.
+- Estado asustado (frightened) tras comer superpunto, color cambia y pueden ser comidos.
+- Casa de fantasmas y regreso a casa al ser comidos.
+- Túneles de teletransporte laterales.
+- Colisiones y control por cuadrícula; cola de dirección para giros suaves.
+- UI: puntaje, vidas, nivel, mensajes de listos / game over.
+- Reinicio de nivel cuando se comen todos los puntos. Velocidad aumenta ligeramente por nivel.
+
+Requisitos: pip install pygame
+Ejecutar: python pacman.py
+"""
+
+# ----------------------------- Configuración general -----------------------------
+ANCHO_TILES = 28
+ALTO_TILES = 31
+TAM = 20
+ANCHO = ANCHO_TILES * TAM
+ALTO = ALTO_TILES * TAM + 40  # espacio UI superior
+UI_OFFSET = 40
+FPS_BASE = 60
+
+# Colores
+NEGRO = (0, 0, 0)
+AZUL = (33, 33, 255)
+AMARILLO = (255, 204, 0)
+BLANCO = (255, 255, 255)
+ROJO = (255, 0, 0)
+ROSA = (255, 105, 180)
+CIAN = (0, 255, 255)
+NARANJA = (255, 170, 0)
+AZUL_OSCURO = (0, 51, 255)
+AZUL_FRIGHT = (30, 144, 255)
+GRIS = (120, 120, 120)
+
+# Mapa: X pared, . pellet, o power pellet, ' ' vacío, H puerta casa
+LEVEL = [
+    "XXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "X............XX............X",
+    "X.XXXX.XXXXX.XX.XXXXX.XXXX.X",
+    "XoXXXX.XXXXX.XX.XXXXX.XXXXoX",
+    "X.XXXX.XXXXX.XX.XXXXX.XXXX.X",
+    "X..........................X",
+    "X.XXXX.XX.XXXXXXXX.XX.XXXX.X",
+    "X.XXXX.XX.XXXXXXXX.XX.XXXX.X",
+    "X......XX....XX....XX......X",
+    "XXXXXX.XXXXX XX XXXXX.XXXXXX",
+    "XXXXXX.XXXXX XX XXXXX.XXXXXX",
+    "XXXXXX.XX          XX.XXXXXX",
+    "XXXXXX.XX XXXXXXXX XX.XXXXXX",
+    "XXXXXX.XX XHHHHHHX XX.XXXXXX",
+    "      .   XHHHHHHX   .      ",
+    "XXXXXX.XX XHHHHHHX XX.XXXXXX",
+    "XXXXXX.XX XXXXXXXX XX.XXXXXX",
+    "XXXXXX.XX          XX.XXXXXX",
+    "XXXXXX.XX XXXXXXXX XX.XXXXXX",
+    "X............XX............X",
+    "X.XXXX.XXXXX.XX.XXXXX.XXXX.X",
+    "Xo..XX................XX..oX",
+    "XXX.XX.XX.XXXXXXXX.XX.XX.XXX",
+    "X......XX....XX....XX......X",
+    "X.XXXXXXXXXX.XX.XXXXXXXXXX.X",
+    "X..........................X",
+    "XXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "                            ",
+    "XXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+    "X..........................X",
+    "XXXXXXXXXXXXXXXXXXXXXXXXXXXX",
+]
+
+# Posiciones iniciales (en celdas)
+PACMAN_START = (13, 23)
+BLINKY_START = (13, 11)
+PINKY_START = (14, 14)
+INKY_START = (12, 14)
+CLYDE_START = (15, 14)
+HOUSE_CENTER = (13, 14)
+
+# Utilidades
+
+def celda_a_pix(c):
+    x, y = c
+    return x * TAM, y * TAM + UI_OFFSET
+
+
+def pix_a_celda(px, py):
+    return int(round(px / TAM)), int(round((py - UI_OFFSET) / TAM))
+
+
+def tile_val(x, y):
+    if 0 <= y < len(LEVEL) and 0 <= x < len(LEVEL[0]):
+        return LEVEL[y][x]
+    return 'X'
+
+
+def es_pared(x, y):
+    return tile_val(x, y) == 'X'
+
+
+def es_puerta(x, y):
+    return tile_val(x, y) == 'H'
+
+
+def vecinos_libres(x, y):
+    dirs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    out = []
+    for dx, dy in dirs:
+        nx, ny = x + dx, y + dy
+        if not es_pared(nx, ny) and not es_puerta(nx, ny):
+            out.append((dx, dy))
+    return out
+
+# ----------------------------- Entidades -----------------------------
+
+class Entidad:
+    def __init__(self, cx, cy, color, vel):
+        self.cx = cx
+        self.cy = cy
+        self.x, self.y = celda_a_pix((cx, cy))
+        self.dir = (0, 0)
+        self.intencion = (0, 0)
+        self.color = color
+        self.vel = vel  # pixeles por frame
+
+    def set_celda(self, cx, cy):
+        self.cx, self.cy = cx, cy
+        self.x, self.y = celda_a_pix((cx, cy))
+
+    def en_centro_celda(self):
+        cx_pix, cy_pix = celda_a_pix((self.cx, self.cy))
+        return abs(self.x - cx_pix) < 1 and abs(self.y - cy_pix) < 1
+
+    def update_grid_pos(self):
+        self.cx, self.cy = pix_a_celda(self.x, self.y)
+
+    def mover(self):
+        # aplica dirección
+        self.x += self.dir[0] * self.vel
+        self.y += self.dir[1] * self.vel
+        self.update_grid_pos()
+        # teletransporte túnel (línea 14 aprox)
+        if self.cy == 14:
+            if self.cx <= 0:
+                self.x, self.y = celda_a_pix((ANCHO_TILES - 2, self.cy))
+                self.update_grid_pos()
+            elif self.cx >= ANCHO_TILES - 1:
+                self.x, self.y = celda_a_pix((1, self.cy))
+                self.update_grid_pos()
+
+    def puede_ir(self, d):
+        dx, dy = d
+        nx, ny = self.cx + dx, self.cy + dy
+        # fantasmas pueden cruzar puerta solo al volver a casa; pacman no
+        if es_pared(nx, ny):
+            return False
+        if es_puerta(nx, ny):
+            return False
+        return True
+
+    def draw(self, surf):
+        pygame.draw.circle(surf, self.color, (int(self.x + TAM/2), int(self.y + TAM/2)), TAM//2 - 1)
+
+
+class Pacman(Entidad):
+    def __init__(self, cx, cy):
+        super().__init__(cx, cy, AMARILLO, vel=2.0)
+        self.vidas = 3
+        self.score = 0
+        self.boca = 0.0  # para animación simple
+
+    def intentar_giro(self):
+        # cola de giro al centro de celda
+        if self.intencion == (0, 0):
+            return
+        if not self.en_centro_celda():
+            return
+        if self.puede_ir(self.intencion):
+            self.dir = self.intencion
+
+    def update(self):
+        self.intentar_giro()
+        # bloquear si siguiente es pared
+        if self.en_centro_celda():
+            nx, ny = self.cx + self.dir[0], self.cy + self.dir[1]
+            if es_pared(nx, ny) or es_puerta(nx, ny):
+                self.dir = (0, 0)
+        self.mover()
+        self.boca += 0.2
+
+    def draw(self, surf):
+        # Pac-Man con boca animada (arco simple)
+        cx = int(self.x + TAM/2)
+        cy = int(self.y + TAM/2)
+        r = TAM//2 - 1
+        ang = (abs(math.sin(self.boca)) * 40 + 10) * math.pi/180
+        dir_angle = { (1,0): 0, (-1,0): math.pi, (0,-1): -math.pi/2, (0,1): math.pi/2 }.get(self.dir, 0)
+        start = dir_angle + ang
+        end = dir_angle - ang
+        pygame.draw.circle(surf, AMARILLO, (cx, cy), r)
+        # triángulo para "boca"
+        p1 = (cx, cy)
+        p2 = (cx + int(math.cos(start)*r), cy + int(math.sin(start)*r))
+        p3 = (cx + int(math.cos(end)*r), cy + int(math.sin(end)*r))
+        pygame.draw.polygon(surf, NEGRO, [p1, p2, p3])
+
+
+class Ghost(Entidad):
+    def __init__(self, nombre, cx, cy, color, vel=1.8):
+        super().__init__(cx, cy, color, vel)
+        self.nombre = nombre
+        self.state = 'chase'  # 'chase', 'fright', 'eyes'
+        self.fright_timer = 0
+        self.reverse_allowed = False
+        self.home = (cx, cy)
+        self.eye_color = BLANCO
+        self.last_dir = (0, 0)
+
+    def set_state(self, st, tiempo=0):
+        self.state = st
+        if st == 'fright':
+            self.fright_timer = tiempo
+        if st == 'eyes':
+            self.vel = 2.4
+        else:
+            self.vel = 1.8
+
+    def target_tile(self, pacman, otros):
+        # Simplificado por fantasma
+        if self.state == 'eyes':
+            return HOUSE_CENTER
+        if self.state == 'fright':
+            # moverse de forma semi-aleatoria lejos de Pac-Man
+            return (random.randint(0, ANCHO_TILES-1), random.randint(0, ALTO_TILES-1))
+        # CHASE behaviors
+        if self.nombre == 'blinky':
+            return (pacman.cx, pacman.cy)
+        if self.nombre == 'pinky':
+            tx = pacman.cx + pacman.dir[0]*4
+            ty = pacman.cy + pacman.dir[1]*4
+            return (max(0,min(ANCHO_TILES-1,tx)), max(0,min(ALTO_TILES-1,ty)))
+        if self.nombre == 'inky':
+            bx, by = pacman.cx + pacman.dir[0]*2, pacman.cy + pacman.dir[1]*2
+            bl = next((g for g in otros if g.nombre=='blinky'), None)
+            bx2, by2 = (bl.cx, bl.cy) if bl else (bx, by)
+            vx, vy = bx - bx2, by - by2
+            return (max(0,min(ANCHO_TILES-1,bx2 + 2*vx)), max(0,min(ALTO_TILES-1,by2 + 2*vy)))
+        if self.nombre == 'clyde':
+            # si está cerca, huye a esquina, si no, persigue
+            dist = abs(self.cx - pacman.cx) + abs(self.cy - pacman.cy)
+            if dist < 6:
+                return (1, ALTO_TILES-2)
+            return (pacman.cx, pacman.cy)
+        return (pacman.cx, pacman.cy)
+
+    def elegir_direccion(self, target):
+        # En intersecciones, elegir dirección que minimice distancia al target (sin reversa)
+        if not self.en_centro_celda():
+            return
+        opciones = []
+        for d in [(-1,0),(1,0),(0,-1),(0,1)]:
+            if (-d[0], -d[1]) == self.dir:  # evitar U-turn inmediato
+                continue
+            nx, ny = self.cx + d[0], self.cy + d[1]
+            if es_pared(nx, ny):
+                continue
+            if self.state != 'eyes' and es_puerta(nx, ny):
+                continue
+            opciones.append(d)
+        if not opciones:
+            # si no hay opción, permitir reversa
+            opciones = [(-self.dir[0], -self.dir[1])]
+        if self.state == 'fright':
+            self.dir = random.choice(opciones)
+            return
+        # elegir por menor distancia euclídea
+        def dist(d):
+            nx, ny = self.cx + d[0], self.cy + d[1]
+            return (nx - target[0])**2 + (ny - target[1])**2
+        opciones.sort(key=dist)
+        self.dir = opciones[0]
+
+    def update(self, pacman, fantasmas):
+        # actualizar estados
+        if self.state == 'fright':
+            self.fright_timer -= 1
+            if self.fright_timer <= 0:
+                self.state = 'chase'
+        # elegir dirección
+        target = self.target_tile(pacman, fantasmas)
+        self.elegir_direccion(target)
+        # cruzar puerta si eyes y en puerta
+        if self.state == 'eyes':
+            # ojos pueden pasar por puerta
+            pass
+        self.mover()
+
+    def draw(self, surf):
+        cx = int(self.x + TAM/2)
+        cy = int(self.y + TAM/2)
+        r = TAM//2 - 1
+        color = AZUL_FRIGHT if self.state == 'fright' else self.color
+        pygame.draw.circle(surf, color, (cx, cy), r)
+        # ojos simples
+        pygame.draw.circle(surf, BLANCO, (cx-3, cy-2), 3)
+        pygame.draw.circle(surf, BLANCO, (cx+3, cy-2), 3)
+        # pupilas apuntan a la dirección
+        pupx = int(self.dir[0]*1.5)
+        pupy = int(self.dir[1]*1.5)
+        pygame.draw.circle(surf, (0,0,0), (cx-3+pupx, cy-2+pupy), 1)
+        pygame.draw.circle(surf, (0,0,0), (cx+3+pupx, cy-2+pupy), 1)
+
+# ----------------------------- Juego -----------------------------
+
+class Juego:
+    def __init__(self):
+        pygame.init()
+        self.pantalla = pygame.display.set_mode((ANCHO, ALTO))
+        pygame.display.set_caption("Pac-Man")
+        self.clock = pygame.time.Clock()
+        self.font = pygame.font.SysFont(None, 24)
+        self.bigfont = pygame.font.SysFont(None, 48)
+        self.level_num = 1
+        self.reset_total()
+
+    def reset_total(self):
+        self.grid = [list(row) for row in LEVEL]
+        self.pac = Pacman(*PACMAN_START)
+        self.fantasmas = [
+            Ghost('blinky', *BLINKY_START, ROJO),
+            Ghost('pinky', *PINKY_START, ROSA),
+            Ghost('inky', *INKY_START, CIAN),
+            Ghost('clyde', *CLYDE_START, NARANJA),
+        ]
+        self.combo_eat = 0  # para 200-400-800-1600
+        self.ready_timer = FPS_BASE * 2
+        self.game_over = False
+        # velocidades por nivel
+        vel_p = 2.0 + (self.level_num-1) * 0.05
+        vel_g = 1.8 + (self.level_num-1) * 0.04
+        self.pac.vel = vel_p
+        for g in self.fantasmas:
+            g.vel = vel_g
+
+    def reset_nivel(self):
+        # reiniciar posiciones y pellets
+        # mantener score/vidas/nivel
+        self.grid = [list(row) for row in LEVEL]
+        self.pac.set_celda(*PACMAN_START)
+        self.pac.dir = (0, 0)
+        self.pac.intencion = (0, 0)
+        starts = [BLINKY_START, PINKY_START, INKY_START, CLYDE_START]
+        for g, st in zip(self.fantasmas, starts):
+            g.set_celda(*st)
+            g.dir = (0, 0)
+            g.state = 'chase'
+        self.combo_eat = 0
+        self.ready_timer = FPS_BASE * 2
+
+    def dibujar_lab(self):
+        # paredes
+        for y, fila in enumerate(self.grid):
+            for x, celda in enumerate(fila):
+                if celda == 'X':
+                    px, py = celda_a_pix((x, y))
+                    pygame.draw.rect(self.pantalla, AZUL_OSCURO, (px, py, TAM, TAM), 2)
+                elif celda == '.':
+                    px, py = celda_a_pix((x, y))
+                    pygame.draw.circle(self.pantalla, BLANCO, (px+TAM//2, py+TAM//2), 2)
+                elif celda == 'o':
+                    px, py = celda_a_pix((x, y))
+                    pygame.draw.circle(self.pantalla, BLANCO, (px+TAM//2, py+TAM//2), 5)
+                elif celda == 'H':
+                    px, py = celda_a_pix((x, y))
+                    pygame.draw.rect(self.pantalla, GRIS, (px+4, py+TAM//2-2, TAM-8, 4))
+
+    def comer(self):
+        cx, cy = self.pac.cx, self.pac.cy
+        if self.grid[cy][cx] == '.':
+            self.grid[cy][cx] = ' '
+            self.pac.score += 10
+        elif self.grid[cy][cx] == 'o':
+            self.grid[cy][cx] = ' '
+            self.pac.score += 50
+            self.combo_eat = 0
+            for g in self.fantasmas:
+                if g.state != 'eyes':
+                    g.set_state('fright', tiempo=int(FPS_BASE*6))
+
+    def colision_pac_ghost(self, g):
+        # medir en pixeles
+        dx = (self.pac.x - g.x)
+        dy = (self.pac.y - g.y)
+        return abs(dx) < TAM*0.6 and abs(dy) < TAM*0.6
+
+    def update(self):
+        if self.game_over:
+            return
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+            elif e.type == pygame.KEYDOWN:
+                if e.key == pygame.K_ESCAPE:
+                    pygame.quit(); sys.exit()
+                if e.key == pygame.K_LEFT:
+                    self.pac.intencion = (-1, 0)
+                elif e.key == pygame.K_RIGHT:
+                    self.pac.intencion = (1, 0)
+                elif e.key == pygame.K_UP:
+                    self.pac.intencion = (0, -1)
+                elif e.key == pygame.K_DOWN:
+                    self.pac.intencion = (0, 1)
+
+        if self.ready_timer > 0:
+            self.ready_timer -= 1
+        else:
+            self.pac.update()
+            self.comer()
+            for g in self.fantasmas:
+                g.update(self.pac, self.fantasmas)
+                if self.colision_pac_ghost(g):
+                    if g.state == 'fright':
+                        # comer fantasma
+                        puntos = [200, 400, 800, 1600][min(self.combo_eat, 3)]
+                        self.pac.score += puntos
+                        self.combo_eat += 1
+                        g.set_state('eyes')
+                        g.set_celda(*HOUSE_CENTER)
+                    elif g.state != 'eyes':
+                        # perder vida
+                        self.pac.vidas -= 1
+                        if self.pac.vidas < 0:
+                            self.game_over = True
+                        else:
+                            self.reset_parcial()
+                        return
+
+            # comprobar si quedan pellets
+            if not any(c in ('.','o') for fila in self.grid for c in fila):
+                self.level_num += 1
+                self.reset_nivel()
+
+    def reset_parcial(self):
+        # después de perder una vida
+        self.pac.set_celda(*PACMAN_START)
+        self.pac.dir = (0, 0)
+        self.pac.intencion = (0, 0)
+        starts = [BLINKY_START, PINKY_START, INKY_START, CLYDE_START]
+        for g, st in zip(self.fantasmas, starts):
+            g.set_celda(*st)
+            g.dir = (0, 0)
+            if g.state != 'eyes':
+                g.state = 'chase'
+        self.combo_eat = 0
+        self.ready_timer = FPS_BASE * 2
+
+    def draw_ui(self):
+        # fondo UI
+        pygame.draw.rect(self.pantalla, NEGRO, (0, 0, ANCHO, UI_OFFSET))
+        text = self.font.render(f"Puntaje: {self.pac.score}", True, BLANCO)
+        self.pantalla.blit(text, (10, 10))
+        lvl = self.font.render(f"Nivel: {self.level_num}", True, BLANCO)
+        self.pantalla.blit(lvl, (ANCHO - 150, 10))
+        # vidas
+        for i in range(max(0,self.pac.vidas)):
+        pygame.draw.circle(self.pantalla, AMARILLO, (200 + i*20, 20), 8)
+    
+        # >>> Tu firma aquí
+        autor = self.font.render("Creado por Alberto", True, BLANCO)
+        self.pantalla.blit(autor, (ANCHO//2 - autor.get_width()//2, 10))
+
+
+    def draw(self):
+        self.pantalla.fill(NEGRO)
+        self.draw_ui()
+        self.dibujar_lab()
+        self.pac.draw(self.pantalla)
+        for g in self.fantasmas:
+            g.draw(self.pantalla)
+        if self.ready_timer > 0 and not self.game_over:
+            t = self.bigfont.render("READY!", True, BLANCO)
+            self.pantalla.blit(t, (ANCHO//2 - t.get_width()//2, UI_OFFSET + 12*TAM))
+        if self.game_over:
+            t = self.bigfont.render("GAME OVER", True, BLANCO)
+            self.pantalla.blit(t, (ANCHO//2 - t.get_width()//2, UI_OFFSET + 12*TAM))
+        pygame.display.flip()
+
+    def run(self):
+        while True:
+            self.clock.tick(FPS_BASE)
+            self.update()
+            self.draw()
+
+
+if __name__ == "__main__":
+    Juego().run()
